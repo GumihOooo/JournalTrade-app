@@ -7,6 +7,7 @@ import '../../core/errors/failure.dart';
 import '../settings/user_settings_provider.dart';
 import '../trades/domain/trade.dart';
 import 'journal_provider.dart';
+import 'journal_search.dart';
 
 /// Journal screen (P0-09.01..21): search, filter chips, sort sheet,
 /// and the reactive newest-first trade list. All filtering/sorting is
@@ -29,10 +30,16 @@ class _JournalScreenState extends ConsumerState<JournalScreen> {
     super.dispose();
   }
 
-  /// Server fetches newest-first; local sort overlays any of the five
-  /// options without re-fetching.
-  List<Trade> _visible(List<Trade> trades) =>
-      sortTrades(filterTrades(trades, _filter, _search.text), _sort);
+  /// Filter chips narrow the list; the ranked search then decides order
+  /// and supplies the snippet. An explicit sort still wins over ranking —
+  /// picking "Profit/Loss" must not be silently overruled by relevance.
+  List<TradeSearchHit> _visible(List<Trade> trades) {
+    final hits = searchTrades(filterTrades(trades, _filter, ''), _search.text);
+    if (_sort == JournalSort.newest) return hits;
+    final sorted = sortTrades([for (final h in hits) h.trade], _sort);
+    final byId = {for (final h in hits) h.trade.id: h};
+    return [for (final t in sorted) byId[t.id]!];
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -113,10 +120,12 @@ class _JournalScreenState extends ConsumerState<JournalScreen> {
                     return Padding(
                       padding: const EdgeInsets.only(bottom: 12),
                       child: TradeListTile(
-                        trade: visible[i],
+                        trade: visible[i].trade,
                         currency: ref.read(balanceCurrencyProvider),
+                        snippet: visible[i].snippet,
+                        snippetRanges: visible[i].ranges,
                         onTap: () =>
-                            context.push('/trade/${visible[i].id}'),
+                            context.push('/trade/${visible[i].trade.id}'),
                       ),
                     );
                   },
@@ -485,12 +494,54 @@ class TradeListTile extends StatelessWidget {
     super.key,
     required this.trade,
     this.currency = 'USD',
+    this.snippet,
+    this.snippetRanges = const [],
     this.onTap,
   });
 
   final Trade trade;
   final String currency;
+
+  /// Ranked-search excerpt (P0-09.05..08). Null when the query is empty
+  /// or nothing in the free-text fields matched.
+  final String? snippet;
+
+  /// Half-open ranges inside [snippet] that matched the query.
+  final List<(int, int)> snippetRanges;
+
   final VoidCallback? onTap;
+
+  /// Highlighted excerpt: base style plus a bold/colored span per range.
+  /// Ranges are clamped so a stale range can never throw a RangeError.
+  Widget _snippetWidget(BuildContext context) {
+    final theme = Theme.of(context);
+    final c = context.gumiColors;
+    final text = snippet!;
+    final base = theme.textTheme.bodySmall?.copyWith(color: c.textMuted);
+    final strong = base?.copyWith(
+      color: c.textPrimary,
+      fontWeight: FontWeight.w700,
+    );
+
+    final spans = <TextSpan>[];
+    var cursor = 0;
+    for (final (rawStart, rawEnd) in snippetRanges) {
+      final start = rawStart.clamp(0, text.length);
+      final end = rawEnd.clamp(start, text.length);
+      if (start > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor, start)));
+      }
+      if (end > start) spans.add(TextSpan(text: text.substring(start, end), style: strong));
+      cursor = end;
+    }
+    if (cursor < text.length) spans.add(TextSpan(text: text.substring(cursor)));
+
+    return Text.rich(
+      TextSpan(style: base, children: spans),
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -552,6 +603,12 @@ class TradeListTile extends StatelessWidget {
                       style: theme.textTheme.bodySmall
                           ?.copyWith(color: c.textMuted),
                     ),
+                  // Ranked-search excerpt with the matched terms
+                  // emphasised — why this row ranked here.
+                  if (snippet != null && snippet!.trim().isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    _snippetWidget(context),
+                  ],
                 ],
               ),
             ),
